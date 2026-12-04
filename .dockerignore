@@ -7,3 +7,4 @@ venv/
 mlflow.db
 mlruns/
 mlartifacts/
+batch.db

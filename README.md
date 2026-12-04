@@ -1,6 +1,6 @@
 # Titanic Survival Prediction System
 
-A machine learning system that predicts whether a Titanic passenger survived. The model is served as a REST API with **FastAPI**, packaged with **Docker**, used through a **Streamlit** web interface, and tracked and versioned with **MLflow**.
+A machine learning system that predicts whether a Titanic passenger survived. The model is served as a REST API with **FastAPI**, packaged with **Docker**, used through a **Streamlit** web interface, tracked and versioned with **MLflow**, and also run as a scheduled **batch prediction pipeline** over a SQLite database.
 
 ## Architecture
 
@@ -10,6 +10,8 @@ Training:   train.py ──► MLflow (experiments, metrics, Model Registry "tit
                 └──► model.joblib
                           │
 Serving:    User ──► Streamlit (frontend.py, :8501) ──HTTP──► FastAPI in Docker (main.py, :8000) ──► model.joblib
+
+Batch:      scheduler.py (every 5 min) ──► batch_predict.py ──► batch.db: input_data ──► model.joblib ──► batch.db: predictions
 ```
 
 | Component | File | Role |
@@ -19,6 +21,7 @@ Serving:    User ──► Streamlit (frontend.py, :8501) ──HTTP──► Fa
 | API | `main.py` | FastAPI service with `GET /` and `POST /predict` |
 | Container | `Dockerfile` | runs the API in Docker |
 | Frontend | `frontend.py` | Streamlit page where users enter passenger data and see the prediction |
+| Batch pipeline | `init_db.py`, `batch_predict.py`, `scheduler.py` | reads passengers from a database, predicts them and stores the results on a schedule |
 
 The frontend does not load the model itself: it sends requests to the API, so the interface and the model service are independent parts.
 
@@ -32,13 +35,18 @@ ml-titanic/
 ├── model.joblib              # model used by the API (preprocessing + classifier)
 ├── main.py                   # FastAPI application
 ├── frontend.py               # Streamlit web interface
+├── init_db.py                # creates batch.db and fills input_data
+├── batch_predict.py          # one batch run: input_data -> model -> predictions
+├── scheduler.py              # runs batch_predict every 5 minutes
+├── add_new_data.py           # adds new passengers to simulate incoming data
+├── show_predictions.py       # prints what is stored in the database
 ├── requirements.txt          # Python dependencies
 ├── Dockerfile                # container instructions
 ├── .dockerignore
 └── README.md
 ```
 
-`mlflow.db` (the local MLflow database) is created by `train.py` and is not stored in Git.
+`mlflow.db` (the local MLflow database) is created by `train.py`, and `batch.db` (the batch prediction database) is created by `init_db.py`. Neither is stored in Git.
 
 ## Dataset
 
@@ -277,6 +285,75 @@ curl -X POST http://127.0.0.1:8000/predict \
   -d '{"pclass": 3, "sex": "male", "age": 25, "sibsp": 0, "parch": 0, "fare": 7.25, "embarked": "S"}'
 ```
 
+## Batch prediction pipeline
+
+Besides answering single requests through the API, the model also runs as a **batch job**: it reads passengers from a database, predicts all of them at once and writes the results back. It runs automatically every 5 minutes.
+
+### Database (SQLite, `batch.db`)
+
+**`input_data`:** one row per passenger, one column per feature.
+
+| Column | Type |
+|---|---|
+| `id` | INTEGER, primary key |
+| `Pclass` | INTEGER |
+| `Sex` | TEXT |
+| `Age` | REAL, can be NULL |
+| `SibSp` | INTEGER |
+| `Parch` | INTEGER |
+| `Fare` | REAL |
+| `Embarked` | TEXT, can be NULL |
+
+**`predictions`:** one row per predicted passenger.
+
+| Column | Type |
+|---|---|
+| `id` | INTEGER, the same `id` as in `input_data` |
+| `prediction` | INTEGER, 1 = survived, 0 = died |
+| `probability` | REAL, probability of survival |
+| `prediction_timestamp` | TEXT, when the batch run made the prediction |
+
+The feature columns have the same names as in training, so the rows read from the database go straight into the model pipeline. Missing `Age` and `Embarked` values (NULL) are filled by the pipeline.
+
+### How a batch run works (`batch_predict.py`)
+
+1. Connects to `batch.db`.
+2. Reads the rows of `input_data` that have **no prediction yet** (`LEFT JOIN predictions ... WHERE predictions.id IS NULL`).
+3. Loads `model.joblib`.
+4. Predicts all these rows at once.
+5. Writes `id`, `prediction`, `probability` and `prediction_timestamp` into `predictions`.
+
+Rows that were already predicted are skipped, so each passenger is predicted exactly once and a run with no new data does nothing.
+
+### Scheduling (`scheduler.py`)
+
+Uses the Python **`schedule`** library: runs a batch immediately on start and then every 5 minutes (`INTERVAL_MINUTES`). If one run fails, the error is printed and the scheduler keeps running.
+
+### How to run
+
+```bash
+python init_db.py           # once: create the tables and load 891 passengers
+python scheduler.py         # start the schedule (leave this terminal open, Ctrl+C to stop)
+```
+
+In a second terminal, simulate new incoming data and check the results:
+
+```bash
+python add_new_data.py 5    # add 5 new passengers to input_data
+python show_predictions.py  # after the next run: counts, batch runs and the latest predictions
+```
+
+A single run without the schedule: `python batch_predict.py`.
+
+### Example output
+
+```
+Predicted 891 new rows: 271 survived, 620 died      # first run
+No new rows to predict                              # next run, nothing new
+Added 5 new passengers to input_data (total rows: 896)
+Predicted 5 new rows: 3 survived, 2 died            # the following run picks them up
+```
+
 ## Tech stack
 
-Python 3.14 · pandas · scikit-learn · joblib · FastAPI · Uvicorn · Docker · MLflow · Streamlit · requests
+Python 3.14 · pandas · scikit-learn · joblib · FastAPI · Uvicorn · Docker · MLflow · Streamlit · requests · SQLite · schedule
